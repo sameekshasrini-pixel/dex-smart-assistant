@@ -33,7 +33,11 @@ ai = [
 computer = [
     "pillow>=10.4.0",
     "pyautogui>=0.9.54",
+    "pyserial>=3.5",
     "playwright>=1.45.0",
+]
+packaging = [
+    "pyinstaller>=6.10.0",
 ]
 
 [project.scripts]

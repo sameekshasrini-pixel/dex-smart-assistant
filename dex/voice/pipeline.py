@@ -12,7 +12,7 @@ from dex.platforms.base import PlatformAdapter
 from dex.security.permissions import PermissionManager
 from dex.security.secrets import SecretManager
 from dex.voice.audio_processing import EchoCanceller, SpeechGatingFilter
-from dex.voice.microphone import MicrophoneManager
+from dex.voice.microphone import MicrophoneManager, compute_rms
 from dex.voice.speech_output import SoundFeedback, SpeechOutputManager
 from dex.voice.transcription import HybridTranscriber, TranscriptionResult
 from dex.voice.vad import SileroVAD, SpeechEndpointDetector
@@ -72,6 +72,9 @@ class VoicePipeline:
         self._awake_until = 0.0
         self._last_dispatched_text = ""
         self._last_dispatched_ts = 0.0
+        self._calib_samples: list[list[float]] = []
+        self._needs_live_calibration = False
+        self._vad_dispatch_lock = threading.Lock()
 
     @property
     def is_running(self) -> bool:
@@ -101,6 +104,8 @@ class VoicePipeline:
             return False, msg
 
         self.vad.noise_floor_rms = self.microphone.noise_floor_rms
+        self._needs_live_calibration = not self.microphone.is_calibrated
+        self._calib_samples.clear()
         self._running = True
         if self._worker is None or not self._worker.is_alive():
             self._worker = threading.Thread(target=self._loop, name="dex-voice-pipeline", daemon=True)
@@ -117,10 +122,11 @@ class VoicePipeline:
 
     def begin_push_to_talk(self) -> None:
         """Start capturing a direct command for push-to-talk or hold-to-talk."""
+        self.microphone.clear_frames()
         self._ptt_buffer.clear()
         self.endpoint.reset()
+        self._awake_until = 0.0
         self._ptt_active = True
-        self._awake_until = time.monotonic() + self._config.voice.speech_timeout_sec
         self.sounds.play("listening")
         self._emit_state("listening", "Listening...", "Hold to talk active")
 
@@ -128,10 +134,15 @@ class VoicePipeline:
         if not self._ptt_active:
             return
         self._ptt_active = False
-        frames = list(self._ptt_buffer)
+        self._awake_until = 0.0
+        trailing = self.microphone.drain_frames()
+        frames = list(self._ptt_buffer) + trailing
         self._ptt_buffer.clear()
         self.endpoint.reset()
-        if frames:
+
+        min_rms = max(0.004, self.microphone.noise_floor_rms * 0.85)
+        has_speech_energy = any(compute_rms(f) >= min_rms for f in frames)
+        if len(frames) >= 4 and has_speech_energy:
             threading.Thread(
                 target=self.process_utterance,
                 args=(frames,),
@@ -140,7 +151,7 @@ class VoicePipeline:
                 daemon=True,
             ).start()
         else:
-            self._emit_state("idle", "No audio captured.", "Hold the button while speaking")
+            self._emit_state("idle", "No speech captured.", "Hold the button while speaking")
 
     def process_utterance(
         self,
@@ -222,6 +233,21 @@ class VoicePipeline:
                     self._ptt_buffer.append(frame)
                     continue
 
+                if self._needs_live_calibration:
+                    if compute_rms(frame) < 0.05:
+                        self._calib_samples.append(frame)
+                        if len(self._calib_samples) >= 8:
+                            self.microphone.calibrate_noise_floor(self._calib_samples)
+                            self.vad.noise_floor_rms = self.microphone.noise_floor_rms
+                            self._calib_samples.clear()
+                            self._needs_live_calibration = False
+                        continue
+                    self._needs_live_calibration = False
+
+                if self._config.general.interaction_mode in ("push_to_talk", "hold_to_talk"):
+                    self.endpoint.reset()
+                    continue
+
                 decision = self.speech_gate.evaluate(
                     frame,
                     noise_floor_rms=self.microphone.noise_floor_rms,
@@ -237,13 +263,22 @@ class VoicePipeline:
                 )
                 if event.started:
                     logger.debug("Voice speech started (mode=%s)", self._config.general.interaction_mode)
-                    if self._config.general.interaction_mode in ("always_listening", "push_to_talk", "hold_to_talk") or (
+                    if self._config.general.interaction_mode == "always_listening" or (
                         time.monotonic() <= self._awake_until
                     ):
                         self._emit_state("listening", "Listening...", "Speech detected")
                 if event.ended and event.utterance_frames:
                     logger.debug("Voice speech ended (%d frames)", len(event.utterance_frames))
-                    self.process_utterance(event.utterance_frames)
+                    utterance = list(event.utterance_frames)
+                    if self._vad_dispatch_lock.acquire(blocking=False):
+                        def _dispatch_vad(buf: list[list[float]] = utterance) -> None:
+                            try:
+                                if not self._ptt_active:
+                                    self.process_utterance(buf)
+                            finally:
+                                self._vad_dispatch_lock.release()
+
+                        threading.Thread(target=_dispatch_vad, name="dex-vad-dispatch", daemon=True).start()
             except Exception as exc:
                 logger.exception("Voice pipeline recovered from frame error: %s", exc)
                 if self._on_error:

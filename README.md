@@ -151,6 +151,23 @@ QT_QPA_PLATFORM=offscreen pytest -v
 
 ---
 
+## Packaging (Windows & macOS)
+
+Install PyInstaller in your virtual environment, then run the cross-platform build script using [`packaging/dex.spec`](packaging/dex.spec):
+
+```powershell
+# Windows (creates dist\DEX\DEX.exe; add --onefile for single-EXE dist\DEX.exe)
+.\.venv\Scripts\python.exe -m pip install pyinstaller
+.\.venv\Scripts\python.exe packaging\build.py --clean --check
+```
+```bash
+# macOS (creates dist/DEX.app bundle with Privacy Info.plist entries)
+python -m pip install pyinstaller
+python packaging/build.py --clean --check
+```
+
+---
+
 ## Architecture & Security
 
 ```text

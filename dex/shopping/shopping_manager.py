@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
@@ -369,9 +370,28 @@ class ShoppingManager:
             and self._permissions.get_state("browser_automation") != "denied"
         ):
             try:
-                _, browser_note = self.playwright_session.add_to_cart(platform, title)
+                add_fn = self.playwright_session.add_to_cart
+                sig = inspect.signature(add_fn)
+                kwargs: dict[str, Any] = {}
+                if "quantity" in sig.parameters:
+                    kwargs["quantity"] = max(1, int(quantity))
+                if "variant" in sig.parameters:
+                    kwargs["variant"] = variant
+                add_ok, browser_note = add_fn(platform, title, **kwargs)
+            except InterruptedError:
+                raise
             except Exception as exc:
-                browser_note = f"Browser cart click skipped: {exc}"
+                add_ok = False
+                browser_note = f"Browser cart click failed: {exc}"
+            if not add_ok:
+                self._audit.record(
+                    event_type="shopping_cart_failed",
+                    actor="system",
+                    target=f"{platform}:{title}",
+                    decision="failed",
+                    details={"quantity": max(1, int(quantity)), "variant": variant, "reason": browser_note},
+                )
+                return False, browser_note or f"Failed to add '{title}' to {platform} cart."
         elif (
             not self._browser.simulate
             and self._apps is not None
@@ -410,6 +430,8 @@ class ShoppingManager:
                                 self._mouse.click(ax, ay)
                                 browser_note = f"Clicked 'Add' on '{title}' in Chrome."
                                 clicked_add = True
+                    except InterruptedError:
+                        raise
                     except Exception:
                         pass
 
@@ -423,15 +445,40 @@ class ShoppingManager:
                         browser_note = f"Clicked 'Add' on '{title}' in Chrome."
                         clicked_add = True
 
-                # After pressing '+' / 'ADD', handle variant/pack-size customization popups if one opened
-                if clicked_add:
-                    popup_note = self._resolve_variant_popup_in_chrome(platform, title, variant)
-                    if popup_note:
-                        browser_note = f"{browser_note} {popup_note}".strip()
+                if not clicked_add:
+                    return False, f"Could not find or click 'Add' for '{title}' in {platform}."
+
+                # Wait for page response and handle Scenario 1 (customisation popup) vs Scenario 2 (direct add)
+                popup_ok, popup_note = self._resolve_variant_popup_in_chrome(platform, title, variant)
+                if popup_note:
+                    browser_note = f"{browser_note} {popup_note}".strip()
+                if not popup_ok:
+                    self._audit.record(
+                        event_type="shopping_cart_failed",
+                        actor="system",
+                        target=f"{platform}:{title}",
+                        decision="failed",
+                        details={"quantity": max(1, int(quantity)), "variant": variant, "reason": popup_note},
+                    )
+                    return False, browser_note
+
+                # Verify that the requested item and quantity are actually in the cart
+                cart_ok, cart_note = self._verify_cart_in_chrome(platform, title, max(1, int(quantity)))
+                if cart_note:
+                    browser_note = f"{browser_note} {cart_note}".strip()
+                if not cart_ok:
+                    self._audit.record(
+                        event_type="shopping_cart_failed",
+                        actor="system",
+                        target=f"{platform}:{title}",
+                        decision="failed",
+                        details={"quantity": max(1, int(quantity)), "variant": variant, "reason": cart_note},
+                    )
+                    return False, browser_note
             except InterruptedError:
                 raise
             except Exception as exc:
-                browser_note = f"Chrome Add click skipped: {exc}"
+                return False, f"Chrome Add action failed: {exc}"
 
         item = CartStageItem(
             platform=platform,
@@ -467,8 +514,88 @@ class ShoppingManager:
             "Please complete checkout yourself."
         )
 
-    def _resolve_variant_popup_in_chrome(self, platform: str, title: str, variant: str) -> str:
-        """If pressing '+' opened a pack-size/customization modal, click the option(s) and Add Item."""
+    @staticmethod
+    def _norm_to_px(x_1000: Any, y_1000: Any, width: int, height: int) -> tuple[int, int] | None:
+        if x_1000 is None or y_1000 is None:
+            return None
+        try:
+            px = int(round((float(x_1000) / 1000.0) * width))
+            py = int(round((float(y_1000) / 1000.0) * height))
+        except (TypeError, ValueError):
+            return None
+        if 20 <= px <= width - 20 and 60 <= py <= height - 20:
+            return px, py
+        return None
+
+    def _select_popup_option_in_chrome(
+        self,
+        platform: str,
+        title: str,
+        variant: str,
+        snap: Any,
+    ) -> tuple[bool, str]:
+        """Fallback lookup to explicitly select a customisation option before clicking Confirm."""
+        if self._targets is not None:
+            try:
+                elems = self._targets._accessibility.list_elements(max_items=120)
+                pref = "" if variant.strip().lower() in ("", "standard") else variant.strip().lower()
+                # Prefer option '+' / 'ADD' buttons inside the customisation pop-up (excluding bottom Confirm/Add Item CTA)
+                plus_opts = [
+                    e
+                    for e in elems
+                    if e.center_y >= 100
+                    and e.name.strip().lower() in ("+", "add", "+ add", "add +")
+                    and "button" in e.role.lower()
+                ]
+                radio_opts = [
+                    e
+                    for e in elems
+                    if any(r in e.role.lower() for r in ("radio", "checkbox", "option"))
+                    and e.center_y >= 100
+                ]
+                candidates = radio_opts or plus_opts
+                if candidates:
+                    chosen = next((e for e in candidates if pref and pref in e.name.lower()), candidates[0])
+                    logger.info("UIA selecting customisation option '%s' at (%d, %d)", chosen.name, chosen.center_x, chosen.center_y)
+                    self._mouse.click(chosen.center_x, chosen.center_y)
+                    self._sleep(0.35)
+                    return True, chosen.name
+            except InterruptedError:
+                raise
+            except Exception:
+                pass
+
+        if self._gemini is None or not self._gemini.is_configured:
+            return False, ""
+
+        opt_prompt = (
+            f"Look at this {snap.width}x{snap.height} {platform} screenshot with an open customisation popup for '{title}'. "
+            f"Find the '+' / 'ADD' button (or radio/checkbox) next to the option matching '{variant}' (or the FIRST available option if none matches). "
+            "Do NOT return the Confirm / Add Item / Done button coordinates at the bottom of the popup. "
+            'Return JSON: {"found": true, "selected_label": "...", "opt_x_1000": int, "opt_y_1000": int}.'
+        )
+        try:
+            raw = self._gemini.analyze_image(snap.png_bytes, opt_prompt, json_mode=True)
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.DOTALL).strip()
+            odata = json.loads(cleaned)
+        except InterruptedError:
+            raise
+        except Exception:
+            return False, ""
+
+        if not isinstance(odata, dict) or not odata.get("found"):
+            return False, ""
+        coords = self._norm_to_px(odata.get("opt_x_1000"), odata.get("opt_y_1000"), snap.width, snap.height)
+        if coords is None:
+            return False, ""
+        label = str(odata.get("selected_label", "")).strip()
+        logger.info("Chrome Vision selecting popup option '%s' at (%d, %d)", label, coords[0], coords[1])
+        self._mouse.click(coords[0], coords[1])
+        self._sleep(0.4)
+        return True, label
+
+    def _resolve_variant_popup_in_chrome(self, platform: str, title: str, variant: str) -> tuple[bool, str]:
+        """Detect Scenario 1 (customisation popup) vs Scenario 2 (direct add); select option BEFORE Confirm."""
         if (
             self._capture is None
             or self._gemini is None
@@ -477,20 +604,23 @@ class ShoppingManager:
             or self._permissions.get_state("cloud_ai") == "denied"
             or self._permissions.get_state("screen_capture") == "denied"
         ):
-            return ""
+            return True, ""
 
         notes: list[str] = []
-        for _layer in range(2):
-            self._sleep(1.0)
+        # Wait briefly for page to respond after clicking '+'
+        self._sleep(0.6)
+
+        for _layer in range(3):
             try:
                 snap = self._capture.capture()
                 modal_prompt = (
                     f"Look at this {snap.width}x{snap.height} {platform} screenshot right after clicking '+' / 'ADD' for '{title}' "
                     f"(preferred variant/size: '{variant}'). "
-                    "Did a modal/popup appear asking you to pick a pack size / variant / option (2+ options or customization) or click an 'Add Item' / 'ADD' button inside a popup? "
-                    'If NO popup appeared (item is already added or counter shows 1), return JSON: {"popup_open": false}. '
-                    "If YES a popup is open, select the option matching preferred variant (or the best/first option) AND locate the popup's 'Add Item' / 'Confirm' / 'ADD' button. "
-                    'Return JSON: {"popup_open": true, "selected_label": "...", "opt_x_1000": int, "opt_y_1000": int, "confirm_x_1000": int, "confirm_y_1000": int}.'
+                    "Did a modal/popup appear asking you to pick a pack size / variant / customisation option (2+ options or customization) or click an 'Add Item' / 'ADD' button inside a popup? "
+                    'If NO popup appeared (item is already added or counter shows 1 without a popup), return JSON: {"popup_open": false}. '
+                    "If YES a popup is open: Swiggy customisation popups typically have a '+' / 'ADD' button (or radio/checkbox) next to each option AND a separate 'Confirm' / 'Add Item' button. "
+                    "Locate the '+' / option button next to the preferred variant (or the FIRST available option) in opt_x_1000/opt_y_1000, AND locate the separate 'Confirm' / 'Add Item' button in confirm_x_1000/confirm_y_1000 (these must NOT be the same button). "
+                    'Return JSON: {"popup_open": true, "has_options": true, "option_already_selected": false, "selected_label": "...", "opt_x_1000": int, "opt_y_1000": int, "confirm_x_1000": int, "confirm_y_1000": int}.'
                 )
                 raw = self._gemini.analyze_image(snap.png_bytes, modal_prompt, json_mode=True)
                 cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.DOTALL).strip()
@@ -498,32 +628,145 @@ class ShoppingManager:
             except InterruptedError:
                 raise
             except Exception:
-                break
+                return True, " ".join(notes)
 
             if not isinstance(data, dict) or not data.get("popup_open"):
-                break
+                # Scenario 2 on layer 0 (no popup), or popup closed cleanly after Confirm
+                return True, " ".join(notes)
 
-            clicked_any = False
-            if "opt_x_1000" in data and "opt_y_1000" in data and data["opt_x_1000"] is not None:
-                ox = int(round((float(data["opt_x_1000"]) / 1000.0) * snap.width))
-                oy = int(round((float(data["opt_y_1000"]) / 1000.0) * snap.height))
-                if 20 <= ox <= snap.width - 20 and 60 <= oy <= snap.height - 20:
-                    logger.info("Clicking variant popup option '%s' at (%d, %d)", data.get("selected_label", ""), ox, oy)
-                    self._mouse.click(ox, oy)
-                    clicked_any = True
-                    self._sleep(0.35)
-
-            if "confirm_x_1000" in data and "confirm_y_1000" in data and data["confirm_x_1000"] is not None:
-                cx = int(round((float(data["confirm_x_1000"]) / 1000.0) * snap.width))
-                cy = int(round((float(data["confirm_y_1000"]) / 1000.0) * snap.height))
-                if 20 <= cx <= snap.width - 20 and 60 <= cy <= snap.height - 20:
-                    logger.info("Clicking variant popup confirm/Add at (%d, %d)", cx, cy)
-                    self._mouse.click(cx, cy)
-                    clicked_any = True
-                    self._sleep(0.45)
-
+            # Scenario 1: A customisation modal/popup IS open.
+            has_options = bool(data.get("has_options", True))
+            already_selected = bool(data.get("option_already_selected", False))
             label = str(data.get("selected_label", "")).strip()
+            opt_coords = self._norm_to_px(data.get("opt_x_1000"), data.get("opt_y_1000"), snap.width, snap.height)
+            confirm_coords = self._norm_to_px(data.get("confirm_x_1000"), data.get("confirm_y_1000"), snap.width, snap.height)
+            if (
+                has_options
+                and opt_coords is not None
+                and confirm_coords is not None
+                and abs(opt_coords[0] - confirm_coords[0]) <= 12
+                and abs(opt_coords[1] - confirm_coords[1]) <= 12
+            ):
+                # Reject degenerate coordinates where option == Confirm button
+                opt_coords = None
+
+            option_selected = False
+            if opt_coords is not None:
+                logger.info("Clicking variant popup option '%s' at (%d, %d)", label, opt_coords[0], opt_coords[1])
+                self._mouse.click(opt_coords[0], opt_coords[1])
+                option_selected = True
+                self._sleep(0.4)
+            elif has_options and not already_selected:
+                # Never skip directly to Confirm when options are required but opt coords were missing
+                opt_ok, fallback_label = self._select_popup_option_in_chrome(platform, title, variant, snap)
+                if not opt_ok:
+                    return False, f"Customisation popup opened for '{title}', but no valid option could be selected."
+                option_selected = True
+                if fallback_label:
+                    label = fallback_label
+            elif already_selected or not has_options:
+                option_selected = True
+
+            if not option_selected:
+                return False, f"Customisation popup opened for '{title}', but option selection did not complete."
+
+            # Locate Confirm button (re-query if missing after option selection)
+            if confirm_coords is None:
+                try:
+                    snap_after = self._capture.capture()
+                    c_prompt = (
+                        f"Look at this {snap_after.width}x{snap_after.height} {platform} screenshot after selecting customisation option '{label}'. "
+                        "Locate the popup's 'Add Item' / 'Confirm' / 'Continue' / 'ADD' button. "
+                        'Return JSON: {"found": true, "confirm_x_1000": int, "confirm_y_1000": int}.'
+                    )
+                    raw_c = self._gemini.analyze_image(snap_after.png_bytes, c_prompt, json_mode=True)
+                    cleaned_c = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_c.strip(), flags=re.DOTALL).strip()
+                    cdata = json.loads(cleaned_c)
+                    if isinstance(cdata, dict) and cdata.get("found"):
+                        confirm_coords = self._norm_to_px(
+                            cdata.get("confirm_x_1000"),
+                            cdata.get("confirm_y_1000"),
+                            snap_after.width,
+                            snap_after.height,
+                        )
+                except InterruptedError:
+                    raise
+                except Exception:
+                    confirm_coords = None
+
+            if confirm_coords is None:
+                return False, f"Selected customisation option '{label or title}', but Confirm button was not found."
+
+            logger.info("Clicking variant popup confirm/Add at (%d, %d)", confirm_coords[0], confirm_coords[1])
+            self._mouse.click(confirm_coords[0], confirm_coords[1])
             notes.append(f"Selected popup option '{label}'." if label else "Confirmed variant popup.")
-            if not clicked_any:
-                break
-        return " ".join(notes)
+            # Wait for confirmation action to process before checking whether popup closed or next step opened
+            self._sleep(0.6)
+
+        return False, f"Customisation popup for '{title}' did not close after confirmation."
+
+    def _verify_cart_in_chrome(self, platform: str, title: str, quantity: int) -> tuple[bool, str]:
+        """Verify that the requested item and quantity are actually present in the Chrome Swiggy cart."""
+        if (
+            self._capture is None
+            or self._gemini is None
+            or not self._gemini.is_configured
+            or self._mouse is None
+            or self._permissions.get_state("cloud_ai") == "denied"
+            or self._permissions.get_state("screen_capture") == "denied"
+        ):
+            return True, ""
+
+        for attempt in range(2):
+            try:
+                snap = self._capture.capture()
+                cart_prompt = (
+                    f"Look at this {snap.width}x{snap.height} {platform} screenshot to verify the cart for '{title}' (expected quantity: {quantity}). "
+                    f"If cart items are visible on screen (in a cart drawer, cart bar, or cart page), check whether '{title}' is in the cart and read its quantity. "
+                    "If the cart items are NOT yet visible and there is a 'View Cart' / cart icon button, return cart_open_x_1000 and cart_open_y_1000 so DEX can open the cart. "
+                    'Return JSON: {"cart_visible": bool, "in_cart": bool, "matched_item": "...", "quantity": int, "cart_open_x_1000": int|null, "cart_open_y_1000": int|null}.'
+                )
+                raw = self._gemini.analyze_image(snap.png_bytes, cart_prompt, json_mode=True)
+                cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.DOTALL).strip()
+                data = json.loads(cleaned)
+            except InterruptedError:
+                raise
+            except Exception:
+                return True, ""
+
+            if not isinstance(data, dict) or not any(k in data for k in ("in_cart", "cart_visible", "verified")):
+                return True, ""
+
+            if data.get("cart_visible") is False and attempt == 0:
+                open_coords = self._norm_to_px(
+                    data.get("cart_open_x_1000"),
+                    data.get("cart_open_y_1000"),
+                    snap.width,
+                    snap.height,
+                )
+                if open_coords is not None:
+                    logger.info("Opening %s cart at (%d, %d) to verify item", platform, open_coords[0], open_coords[1])
+                    self._mouse.click(open_coords[0], open_coords[1])
+                    self._sleep(1.0)
+                    continue
+
+            if data.get("in_cart") is False or data.get("verified") is False:
+                return False, f"Cart verification failed: '{title}' was not found in {platform} cart."
+
+            raw_qty = data.get("quantity")
+            if raw_qty is not None:
+                try:
+                    actual_qty = int(raw_qty)
+                except (TypeError, ValueError):
+                    actual_qty = 0
+                if actual_qty < quantity:
+                    return (
+                        False,
+                        f"Cart verification failed: '{title}' quantity in {platform} cart is {actual_qty}, expected {quantity}.",
+                    )
+
+            matched = str(data.get("matched_item") or title).strip()
+            qty_out = int(raw_qty) if isinstance(raw_qty, (int, float)) and int(raw_qty) > 0 else quantity
+            return True, f"Verified '{matched}' (qty {qty_out}) in {platform} cart."
+
+        return False, f"Could not verify '{title}' in {platform} cart."

@@ -24,11 +24,25 @@ def test_productivity_persistence_across_restart_and_safe_files(tmp_path: Path) 
         latest = lc2.notes.get_latest()
         assert latest is not None and "sketchbooks" in latest.content
         assert len(lc2.alarms.list_alarms()) == 1
+        rems = lc2.reminders.list_reminders()
+        assert len(rems) == 1
+        assert rems[0].message == "submit the report"
+
+        # Non-matching cancel queries must return False without deleting unrelated items
+        assert lc2.alarms.cancel_alarm(query="nonexistent") is False
+        assert len(lc2.alarms.list_alarms()) == 1
+        assert lc2.reminders.cancel_reminder(query="nonexistent") is False
         assert len(lc2.reminders.list_reminders()) == 1
 
         ok_cancel_rem = lc2.reminders.cancel_reminder(query="submit the report")
         assert ok_cancel_rem is True
         assert len(lc2.reminders.list_reminders()) == 0
+
+        # Word-boundary 'at' stripping must preserve leading/trailing 'a' and 't' letters
+        r_med = lc2.reminders.create_from_text("take medicine in 10 minutes")
+        assert r_med.message == "take medicine"
+        r_at = lc2.reminders.create_from_text("submit the report at 10 AM")
+        assert r_at.message == "submit the report"
 
         # Safe file operations & organize downloads
         dl = tmp_path / "Downloads"

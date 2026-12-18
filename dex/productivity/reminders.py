@@ -26,7 +26,15 @@ class RemindersService:
         when_expr = time_match.group(1) if time_match else "in 30 minutes"
         msg = cleaned
         if time_match:
-            msg = (cleaned[: time_match.start()] + cleaned[time_match.end() :]).strip(" ,.-at")
+            prefix = re.sub(
+                r"(?:^|\s+)\bat\b\s*$",
+                "",
+                cleaned[: time_match.start()],
+                flags=re.IGNORECASE,
+            )
+            raw_msg = f"{prefix} {cleaned[time_match.end() :]}"
+            raw_msg = re.sub(r"\s+\bat\b\s*$", "", raw_msg, flags=re.IGNORECASE)
+            msg = re.sub(r"\s+", " ", raw_msg).strip(" ,.-")
         msg = re.sub(r"^(?:to|about)\s+", "", msg, flags=re.IGNORECASE).strip() or cleaned
 
         remind_dt = parse_natural_time(when_expr, now=now)
@@ -45,11 +53,9 @@ class RemindersService:
             return False
         needle = query.strip().lower()
         for item in items:
-            if needle and needle in item.message.lower():
+            if not needle or needle in item.message.lower():
                 if item.id is not None:
                     return self._db.delete_reminder(item.id)
-        if items[0].id is not None:
-            return self._db.delete_reminder(items[0].id)
         return False
 
     def complete_reminder(self, reminder_id: int) -> bool:

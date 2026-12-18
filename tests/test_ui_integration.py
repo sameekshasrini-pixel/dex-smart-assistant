@@ -42,18 +42,38 @@ def test_dashboard_confirmation_banner_and_productivity_tab(qapp: QApplication, 
         assert win.width() >= 640
         assert win._overlay.width() >= 300
 
-        # Trigger a compound command requiring confirmation
+        # Trigger a compound command requiring confirmation (and verify TTS speaks confirmation + completion)
         win._cmd_input.setText("Open Notepad, type Hello DEX")
         win._send_text_command()
         assert win._confirm_banner.isHidden() is False
         assert win._confirm_banner.isVisible() is True
         assert win._overlay.current_state == OverlayState.CONFIRMATION_REQUIRED
+        assert lc.voice.tts.last_spoken_text
 
         # Approve via overlay signal
+        confirm_prompt_spoken = lc.voice.tts.last_spoken_text
         win._overlay.confirmed.emit(True)
         assert win._confirm_banner.isHidden() is True
         assert lc.last_plan is not None
         assert lc.last_plan.status == TaskStatus.COMPLETED
+        assert lc.voice.tts.last_spoken_text != confirm_prompt_spoken
+
+        # Toggle Gestures from Dashboard Quick Actions
+        assert win._btn_gesture_toggle.text() == "Start Gestures"
+        win._toggle_gestures()
+        assert lc.gestures_enabled is True
+        assert win._btn_gesture_toggle.text() == "Stop Gestures"
+        assert "Gestures:" in win._pill_gesture.text()
+        win._toggle_gestures()
+        assert lc.gestures_enabled is False
+        assert win._btn_gesture_toggle.text() == "Start Gestures"
+
+        # Hold to Talk auto-arms mic on press and disarms it back on release
+        assert lc.microphone_enabled is False
+        win._on_ptt_pressed()
+        assert lc.microphone_enabled is True
+        win._on_ptt_released()
+        assert lc.microphone_enabled is False
 
         # Switch to Productivity page (index 3) and add a note
         win._switch_page(3)

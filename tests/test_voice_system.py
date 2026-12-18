@@ -241,3 +241,169 @@ def test_gemini_audio_stt_404_discovers_model_without_type_error(tmp_path: Path)
         urllib.request.urlopen = orig_urlopen
         GeminiClient._discover_generate_models = orig_discover  # type: ignore[method-assign]
         lc.shutdown()
+
+
+def test_powershell_audio_helpers_escape_single_quotes(monkeypatch: object) -> None:
+    import subprocess
+    import sys
+
+    from dex.platforms.windows.audio import WindowsAudioBackend
+    from dex.voice.speech_output import SpeechOutputManager
+
+    captured_cmds: list[list[str]] = []
+
+    class _Proc:
+        stdout = ""
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> _Proc:
+        captured_cmds.append(cmd)
+        return _Proc()
+
+    monkeypatch.setattr(sys, "platform", "win32")  # type: ignore[attr-defined]
+    monkeypatch.setattr(subprocess, "run", _fake_run)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "av", None)  # type: ignore[attr-defined]
+
+    WindowsAudioBackend.transcribe_wav_native(r"C:\Users\O'Connor\Temp\test.wav")
+    SpeechOutputManager._play_audio_file_path(Path(r"C:\Users\O'Connor\Temp\test.mp3"), volume=0.8)
+
+    assert len(captured_cmds) == 2
+    for cmd in captured_cmds:
+        ps_script = cmd[-1]
+        assert "O''Connor" in ps_script
+        assert "O'Connor" not in ps_script
+    assert "-Sta" in captured_cmds[1]
+
+
+def test_fish_audio_english_only_and_male_default_voices_for_hindi_kannada(tmp_path: Path) -> None:
+    lc = DexLifecycle(data_dir=tmp_path, platform_override="win32", use_keyring=False, simulate_os_actions=True)
+    lc.startup()
+    try:
+        lc.config.voice.tts_provider = "fish_audio"
+        calls: list[tuple[str, str]] = []
+
+        lc.voice.tts._speak_fish_audio = lambda text: (calls.append(("fish_audio", text)), True)[1]  # type: ignore[method-assign]
+        lc.voice.tts._speak_edge_tts = lambda text, voice: (calls.append(("edge_tts", voice)), True)[1]  # type: ignore[method-assign]
+
+        # English -> uses Fish Audio
+        assert lc.voice.tts._speak_sync("Hello DEX", "en") is True
+        assert lc.voice.tts.last_provider_used == "fish_audio"
+
+        # Hindi -> skips Fish Audio, uses default Edge TTS male voice hi-IN-MadhurNeural
+        assert lc.voice.tts._speak_sync("नमस्ते", "hi") is True
+        assert lc.voice.tts.last_provider_used == "edge_tts"
+
+        # Kannada (even if caller passed language='en') -> detects Kannada script, uses kn-IN-GaganNeural
+        assert lc.voice.tts._speak_sync("ಕನ್ನಡ ಭಾಷೆಗೆ ಬದಲಾಯಿಸಲಾಗಿದೆ.", "en") is True
+        assert lc.voice.tts.last_provider_used == "edge_tts"
+
+        assert calls == [
+            ("fish_audio", "Hello DEX"),
+            ("edge_tts", "hi-IN-MadhurNeural"),
+            ("edge_tts", "kn-IN-GaganNeural"),
+        ]
+    finally:
+        lc.shutdown()
+
+
+def test_hold_to_talk_drains_stale_frames_ignores_silence_and_resets_awake(tmp_path: Path) -> None:
+    import time
+
+    lc = DexLifecycle(data_dir=tmp_path, platform_override="win32", use_keyring=False, simulate_os_actions=True)
+    lc.startup()
+    try:
+        transcribed_batches: list[int] = []
+        dispatched: list[str] = []
+        lc.voice._on_command = lambda r: dispatched.append(r.text)
+
+        def _mock_transcribe(frames: list[list[float]], **_kw: object) -> object:
+            transcribed_batches.append(len(frames))
+            return type(
+                "R",
+                (),
+                {"text": "open calculator", "language": "en", "confidence": 0.95, "backend": "mock", "error": ""},
+            )()
+
+        lc.voice.transcriber.transcribe = _mock_transcribe  # type: ignore[method-assign]
+
+        # 1. Push stale old audio into mic queue BEFORE holding PTT -> must be discarded on begin_push_to_talk
+        for _ in range(10):
+            lc.voice.microphone.push_frame(_sine_frame(amp=0.35))
+
+        lc.voice.begin_push_to_talk()
+        assert lc.voice._awake_until == 0.0
+        # Only silent frames captured during hold -> must NOT transcribe or dispatch, and _awake_until stays 0.0
+        for _ in range(6):
+            lc.voice.microphone.push_frame([0.0005] * 480)
+        lc.voice.end_push_to_talk()
+        time.sleep(0.05)
+        assert transcribed_batches == []
+        assert dispatched == []
+        assert lc.voice._awake_until == 0.0
+
+        # 2. Hold PTT with real speech frames -> only the 6 speech frames are transcribed (not the 10 stale ones)
+        lc.voice.begin_push_to_talk()
+        for _ in range(6):
+            lc.voice.microphone.push_frame(_sine_frame(amp=0.35))
+        lc.voice.end_push_to_talk()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not dispatched:
+            time.sleep(0.02)
+        assert transcribed_batches == [6]
+        assert dispatched == ["open calculator"]
+        assert lc.voice._awake_until == 0.0
+
+        # 3. Digital silence does not call cloud STT; Groq 429 enters cooldown
+        import io
+        import urllib.error
+        import urllib.request
+        from dex.voice.transcription import HybridTranscriber
+
+        fresh_transcriber = HybridTranscriber(lc.config, lc.secrets, lc.permissions)
+        silent_res = fresh_transcriber.transcribe([[0.0] * 480 for _ in range(5)])
+        assert silent_res.text == ""
+        assert silent_res.error == "Silent audio."
+
+        orig_urlopen = urllib.request.urlopen
+        try:
+            def _groq_429(req: urllib.request.Request, timeout: float = 6.0) -> object:
+                raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", None, io.BytesIO(b""))  # type: ignore[arg-type]
+
+            urllib.request.urlopen = _groq_429  # type: ignore[assignment]
+            err_res = fresh_transcriber._transcribe_groq_whisper(b"RIFF\x00\x00\x00\x00WAVE", "gsk_test", "en")
+            assert err_res.text == ""
+            assert fresh_transcriber._groq_blocked_until > time.monotonic()
+        finally:
+            urllib.request.urlopen = orig_urlopen
+    finally:
+        lc.shutdown()
+
+
+def test_tts_speaks_voice_confirmation_and_handles_unexpected_errors(tmp_path: Path) -> None:
+    lc = DexLifecycle(data_dir=tmp_path, platform_override="win32", use_keyring=False, simulate_os_actions=True)
+    lc.startup()
+    try:
+        spoken: list[tuple[str, str | None]] = []
+        lc.voice.tts.speak = lambda text, language=None, block=False: (spoken.append((text, language)), True)[1]  # type: ignore[method-assign]
+
+        from dex.voice.transcription import TranscriptionResult
+
+        lc._on_voice_command(TranscriptionResult(text="Open Notepad, type Hello DEX", language="en", confidence=0.95, backend="mock"))
+        assert len(spoken) == 1
+        assert "Confirm" in spoken[0][0] or "step" in spoken[0][0].lower()
+
+        # Re-create fresh manager to verify _speak_sync catches unexpected playback exceptions cleanly
+        from dex.voice.audio_processing import EchoCanceller
+        from dex.voice.speech_output import SpeechOutputManager
+
+        echo = EchoCanceller(enabled=True)
+        tts = SpeechOutputManager(lc.config, lc.secrets, echo_canceller=echo)
+        lc.config.voice.tts_provider = "edge_tts"
+        tts._speak_edge_tts = lambda text, voice: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[method-assign]
+        tts._speak_os_native = lambda text: (_ for _ in ()).throw(RuntimeError("os boom"))  # type: ignore[method-assign]
+
+        assert tts._speak_sync("Hello", "en") is False
+        assert tts.last_provider_used == "none"
+        assert "boom" in tts.last_error
+        assert echo._tts_active is False
+    finally:
+        lc.shutdown()

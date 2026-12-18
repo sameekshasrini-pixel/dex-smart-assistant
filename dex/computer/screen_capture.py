@@ -44,6 +44,58 @@ def compute_layout_signature(active_window: str, width: int, height: int) -> str
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
+def _get_windows_physical_screen_size() -> tuple[int, int] | None:
+    """Query primary monitor physical resolution on Windows without DPI virtualization."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class _DEVMODEW(ctypes.Structure):
+            _fields_ = [
+                ("dmDeviceName", wt.WCHAR * 32),
+                ("dmSpecVersion", wt.WORD),
+                ("dmDriverVersion", wt.WORD),
+                ("dmSize", wt.WORD),
+                ("dmDriverExtra", wt.WORD),
+                ("dmFields", wt.DWORD),
+                ("dmPositionX", wt.LONG),
+                ("dmPositionY", wt.LONG),
+                ("dmDisplayOrientation", wt.DWORD),
+                ("dmDisplayFixedOutput", wt.DWORD),
+                ("dmColor", wt.SHORT),
+                ("dmDuplex", wt.SHORT),
+                ("dmYResolution", wt.SHORT),
+                ("dmTTOption", wt.SHORT),
+                ("dmCollate", wt.SHORT),
+                ("dmFormName", wt.WCHAR * 32),
+                ("dmLogPixels", wt.WORD),
+                ("dmBitsPerPel", wt.DWORD),
+                ("dmPelsWidth", wt.DWORD),
+                ("dmPelsHeight", wt.DWORD),
+                ("dmDisplayFlags", wt.DWORD),
+                ("dmDisplayFrequency", wt.DWORD),
+                ("dmICMMethod", wt.DWORD),
+                ("dmICMIntent", wt.DWORD),
+                ("dmMediaType", wt.DWORD),
+                ("dmDitherType", wt.DWORD),
+                ("dmReserved1", wt.DWORD),
+                ("dmReserved2", wt.DWORD),
+                ("dmPanningWidth", wt.DWORD),
+                ("dmPanningHeight", wt.DWORD),
+            ]
+
+        dm = _DEVMODEW()
+        dm.dmSize = ctypes.sizeof(dm)
+        if ctypes.windll.user32.EnumDisplaySettingsW(None, -1, ctypes.byref(dm)):
+            if dm.dmPelsWidth > 0 and dm.dmPelsHeight > 0:
+                return int(dm.dmPelsWidth), int(dm.dmPelsHeight)
+    except Exception:
+        return None
+    return None
+
+
 class ScreenCaptureService:
     """Captures desktop screenshots off the UI thread while enforcing permissions."""
 
@@ -51,6 +103,7 @@ class ScreenCaptureService:
         self._platform = platform
         self._permissions = permissions
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dex-screen")
+        self._last_capture_size: tuple[int, int] | None = None
 
     def capture(self) -> ScreenSnapshot:
         """Capture the current desktop synchronously (safe to call from worker threads)."""
@@ -67,6 +120,7 @@ class ScreenCaptureService:
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             w, h = img.size
+            self._last_capture_size = (w, h)
             return ScreenSnapshot(
                 width=w,
                 height=h,
@@ -91,6 +145,7 @@ class ScreenCaptureService:
                     pixmap.save(qbuf, "PNG")
                     png_bytes = bytes(qbuf.data())
                     w, h = pixmap.width(), pixmap.height()
+                    self._last_capture_size = (w, h)
                     return ScreenSnapshot(
                         width=w,
                         height=h,
@@ -107,6 +162,7 @@ class ScreenCaptureService:
             b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00\x00\x04\x00\x01"
             b"\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82"
         )
+        self._last_capture_size = (1280, 720)
         return ScreenSnapshot(
             width=1280,
             height=720,
@@ -119,15 +175,33 @@ class ScreenCaptureService:
         """Capture screenshot on a background worker thread without blocking UI."""
         return self._executor.submit(self.capture)
 
-    def current_layout_signature(self) -> str:
-        active_win = get_active_window_title(self._platform.os_name)
+    def _current_physical_screen_size(self) -> tuple[int, int]:
         try:
             from PySide6.QtGui import QGuiApplication
 
-            screen = QGuiApplication.primaryScreen()
-            if screen is not None:
-                geo = screen.geometry()
-                return compute_layout_signature(active_win, geo.width(), geo.height())
+            platform_name = ""
+            if hasattr(QGuiApplication, "platformName"):
+                platform_name = str(QGuiApplication.platformName() or "")
+            if platform_name != "offscreen":
+                screen = QGuiApplication.primaryScreen()
+                if screen is not None:
+                    geo = screen.geometry()
+                    dpr = float(screen.devicePixelRatio() or 1.0)
+                    return (
+                        max(1, int(round(geo.width() * dpr))),
+                        max(1, int(round(geo.height() * dpr))),
+                    )
         except Exception:
             pass
-        return compute_layout_signature(active_win, 1280, 720)
+        if self._last_capture_size is not None:
+            return self._last_capture_size
+        if sys.platform == "win32" and self._platform.os_name == "windows":
+            dims = _get_windows_physical_screen_size()
+            if dims is not None:
+                return dims
+        return 1280, 720
+
+    def current_layout_signature(self) -> str:
+        active_win = get_active_window_title(self._platform.os_name)
+        w, h = self._current_physical_screen_size()
+        return compute_layout_signature(active_win, w, h)

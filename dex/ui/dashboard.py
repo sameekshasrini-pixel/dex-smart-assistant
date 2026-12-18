@@ -44,6 +44,13 @@ class _VoiceBridge(QObject):
     command_finished = Signal(str, str, str)
 
 
+class _GestureBridge(QObject):
+    """Thread-safe signal bridge from background GestureController to Qt UI thread."""
+
+    status_changed = Signal(str, str)
+    gesture_triggered = Signal(str)
+
+
 class DexLogoBadge(QWidget):
     """Minimal luminous geometric emblem for DEX identity."""
 
@@ -103,6 +110,7 @@ class MainDashboard(QMainWindow):
         super().__init__()
         self._lifecycle = lifecycle
         self._overlay_preview_idx = 0
+        self._ptt_auto_armed = False
         self._overlay = FloatingOverlay(
             timeout_sec=lifecycle.config.general.overlay_timeout_sec,
             compact_default=lifecycle.config.advanced.overlay_compact_default,
@@ -121,6 +129,12 @@ class MainDashboard(QMainWindow):
         self._lifecycle.voice._on_audio_level = lambda rms: self._voice_bridge.audio_level.emit(rms)
         self._lifecycle.voice._on_error = lambda err: self._voice_bridge.error_occurred.emit(err)
         self._lifecycle.on_voice_result = lambda instr, rep, st: self._voice_bridge.command_finished.emit(instr, rep, st)
+
+        self._gesture_bridge = _GestureBridge(self)
+        self._gesture_bridge.status_changed.connect(self._on_gesture_status)
+        self._gesture_bridge.gesture_triggered.connect(self._on_gesture_triggered)
+        self._lifecycle.gestures._on_status = lambda st, port: self._gesture_bridge.status_changed.emit(st, port)
+        self._lifecycle.gestures._on_gesture = lambda g: self._gesture_bridge.gesture_triggered.emit(g)
 
         self.setWindowTitle(f"DEX — Personal AI Desktop Assistant (v{__version__})")
         self.setWindowIcon(DexLogoBadge.create_app_icon(64))
@@ -301,11 +315,14 @@ class MainDashboard(QMainWindow):
         self._pill_ai.setObjectName("StatusPill")
         self._pill_mode = QLabel("Mode: wake_word")
         self._pill_mode.setObjectName("StatusPill")
+        self._pill_gesture = QLabel("Gestures: Off")
+        self._pill_gesture.setObjectName("StatusPill")
 
         top_layout.addWidget(self._pill_online)
         top_layout.addWidget(self._pill_mic)
         top_layout.addWidget(self._pill_ai)
         top_layout.addWidget(self._pill_mode)
+        top_layout.addWidget(self._pill_gesture)
         top_layout.addStretch(1)
 
         self._pages = QStackedWidget()
@@ -356,6 +373,9 @@ class MainDashboard(QMainWindow):
         self._btn_dry_run = QPushButton("Dry-Run: Off")
         self._btn_dry_run.clicked.connect(self._toggle_dry_run)
 
+        self._btn_gesture_toggle = QPushButton("Start Gestures")
+        self._btn_gesture_toggle.clicked.connect(self._toggle_gestures)
+
         self._btn_overlay_preview = QPushButton("Preview Floating Popup")
         self._btn_overlay_preview.clicked.connect(self._preview_overlay)
 
@@ -365,6 +385,7 @@ class MainDashboard(QMainWindow):
         quick_layout.addWidget(self._btn_mic_toggle)
         quick_layout.addWidget(self._btn_ptt)
         quick_layout.addWidget(self._btn_dry_run)
+        quick_layout.addWidget(self._btn_gesture_toggle)
         quick_layout.addWidget(self._btn_overlay_preview)
         quick_layout.addWidget(self._btn_probe_net)
         quick_layout.addStretch(1)
@@ -460,6 +481,11 @@ class MainDashboard(QMainWindow):
         elif index == 3:
             self._productivity_view.refresh()
 
+    def _speak_reply_if_enabled(self, reply: str, language: str | None = None) -> None:
+        if self._lifecycle.config.voice.spoken_responses and reply.strip():
+            lang = language or self._lifecycle.config.general.language
+            self._lifecycle.voice.tts.speak(reply, language=lang)
+
     def _send_text_command(self) -> None:
         text = self._cmd_input.text().strip()
         if not text:
@@ -470,12 +496,14 @@ class MainDashboard(QMainWindow):
             reply, record = self._lifecycle.submit_text_command(text)
             self._apply_task_outcome_to_ui(text, reply, record.status)
             self.refresh_all()
+            self._speak_reply_if_enabled(reply)
             return
 
         def _worker() -> None:
             try:
                 reply, record = self._lifecycle.submit_text_command(text)
                 self._voice_bridge.command_finished.emit(text, reply, record.status)
+                self._speak_reply_if_enabled(reply)
             except Exception as exc:
                 self._voice_bridge.command_finished.emit(text, f"Error: {exc}", TaskStatus.FAILED.value)
 
@@ -504,6 +532,7 @@ class MainDashboard(QMainWindow):
                 reply, record = res
                 self._apply_task_outcome_to_ui(record.instruction, reply, record.status)
                 self.refresh_all()
+                self._speak_reply_if_enabled(reply)
             return
 
         self._overlay.set_state(OverlayState.THINKING, "Confirmed" if approved else "Cancelled", "Executing action...")
@@ -514,6 +543,7 @@ class MainDashboard(QMainWindow):
                 if res is not None:
                     reply, record = res
                     self._voice_bridge.command_finished.emit(record.instruction, reply, record.status)
+                    self._speak_reply_if_enabled(reply)
             except Exception as exc:
                 self._voice_bridge.command_finished.emit("Confirmation", f"Error: {exc}", TaskStatus.FAILED.value)
 
@@ -537,13 +567,23 @@ class MainDashboard(QMainWindow):
         self.refresh_all()
 
     def _on_ptt_pressed(self) -> None:
-        if not self._lifecycle.microphone_enabled:
-            self._lifecycle.set_microphone_enabled(True)
+        self._ptt_auto_armed = not self._lifecycle.microphone_enabled
+        if self._ptt_auto_armed:
+            ok, msg = self._lifecycle.set_microphone_enabled(True)
+            if not ok:
+                self._ptt_auto_armed = False
+                self._overlay.set_state(OverlayState.ERROR, "Microphone Blocked", msg, auto_reset=True)
+                self.show_floating_overlay()
+                return
         self._lifecycle.voice.begin_push_to_talk()
         self.refresh_status()
 
     def _on_ptt_released(self) -> None:
         self._lifecycle.voice.end_push_to_talk()
+        if self._ptt_auto_armed:
+            self._ptt_auto_armed = False
+            self._lifecycle.set_microphone_enabled(False)
+            self.refresh_status()
 
     def _toggle_mic(self) -> None:
         target = not self._lifecycle.microphone_enabled
@@ -552,6 +592,20 @@ class MainDashboard(QMainWindow):
             self._overlay.set_state(OverlayState.ERROR, "Microphone Blocked", message, auto_reset=True)
             self.show_floating_overlay()
         self.refresh_status()
+
+    def _toggle_gestures(self) -> None:
+        target = not self._lifecycle.gestures_enabled
+        ok, message = self._lifecycle.set_gestures_enabled(target)
+        if not ok:
+            self._overlay.set_state(OverlayState.ERROR, "Gestures Error", message, auto_reset=True)
+            self.show_floating_overlay()
+        self.refresh_status()
+
+    def _on_gesture_status(self, status: str, _port: str) -> None:
+        self._pill_gesture.setText(f"Gestures: {status}")
+
+    def _on_gesture_triggered(self, gesture: str) -> None:
+        self._pill_gesture.setText(f"Gestures: {self._lifecycle.gestures.status} ({gesture})")
 
     def _toggle_dry_run(self) -> None:
         cfg = self._lifecycle.config
@@ -632,6 +686,8 @@ class MainDashboard(QMainWindow):
 
         dry = self._lifecycle.config.general.dry_run_mode
         self._btn_dry_run.setText(f"Dry-Run: {'On' if dry else 'Off'}")
+        self._pill_gesture.setText(f"Gestures: {st.gesture_status}")
+        self._btn_gesture_toggle.setText("Stop Gestures" if st.gestures_enabled else "Start Gestures")
 
     def refresh_history(self) -> None:
         messages = self._lifecycle.db.list_messages(limit=80)

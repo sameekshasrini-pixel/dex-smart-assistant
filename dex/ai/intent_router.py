@@ -240,7 +240,14 @@ class LocalRuleIntentParser:
 
         # Alarms
         if "cancel" in low and "alarm" in low:
-            return [TypedAction(intent="alarm_cancel", args={"query": clause}, confidence=0.91, description="Cancel alarm")], active_app
+            alarm_query = re.sub(
+                r"^\s*(?:please\s+)?(?:cancel|delete|remove)\s+(?:(?:my|the|a|an)\s+)?(?:alarm(?:\s+(?:for|at))?\s*)?",
+                "",
+                clause,
+                flags=re.IGNORECASE,
+            )
+            alarm_query = re.sub(r"\s*\balarm\b\s*$", "", alarm_query, flags=re.IGNORECASE).strip(" ,.-")
+            return [TypedAction(intent="alarm_cancel", args={"query": alarm_query}, confidence=0.91, description="Cancel alarm")], active_app
         if any(p in low for p in ("show my alarms", "list alarms", "my alarms")):
             return [TypedAction(intent="alarm_list", confidence=0.94, description="List alarms")], active_app
         m_alarm = re.search(r"(?:set\s+(?:an\s+)?alarm\s+(?:for\s+)?|wake\s+me\s+up\s+)(.+)", low)
@@ -256,7 +263,14 @@ class LocalRuleIntentParser:
 
         # Reminders
         if "cancel" in low and "reminder" in low:
-            return [TypedAction(intent="reminder_cancel", args={"query": clause}, confidence=0.91, description="Cancel reminder")], active_app
+            rem_query = re.sub(
+                r"^\s*(?:please\s+)?(?:cancel|delete|remove)\s+(?:(?:my|the|a|an)\s+)?(?:reminder(?:\s+(?:to|about|for))?\s*)?",
+                "",
+                clause,
+                flags=re.IGNORECASE,
+            )
+            rem_query = re.sub(r"\s*\breminder\b\s*$", "", rem_query, flags=re.IGNORECASE).strip(" ,.-")
+            return [TypedAction(intent="reminder_cancel", args={"query": rem_query}, confidence=0.91, description="Cancel reminder")], active_app
         if any(p in low for p in ("show my reminders", "list reminders", "my reminders")):
             return [TypedAction(intent="reminder_list", confidence=0.94, description="List reminders")], active_app
         m_rem = re.search(r"remind\s+me\s+(?:to\s+|about\s+)?(.+)", clause, re.IGNORECASE)

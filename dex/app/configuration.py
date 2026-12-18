@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -52,7 +53,7 @@ class VoiceSettings:
 class AIProviderSettings:
     primary_provider: str = "groq"  # groq | gemini
     groq_model: str = "openai/gpt-oss-20b"
-    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_model: str = "gemini-2.5-flash"
     fallback_enabled: bool = True
     confidence_threshold: float = 0.72
     request_timeout_sec: float = 20.0
@@ -66,6 +67,8 @@ class ComputerControlSettings:
     confirm_messaging_apps: bool = True
     confirm_file_destructive: bool = True
     app_focus_timeout_sec: float = 120.0
+    gesture_port: str = "auto"
+    gesture_baud: int = 9600
 
 
 @dataclass
@@ -152,10 +155,15 @@ def load_env_file(env_path: Path | None = None) -> None:
         return
     if env_path is not None and env_path.exists():
         load_dotenv(dotenv_path=env_path, override=False)
-    else:
-        default_env = Path.cwd() / ".env"
-        if default_env.exists():
-            load_dotenv(dotenv_path=default_env, override=False)
+        return
+    default_env = Path.cwd() / ".env"
+    if default_env.exists():
+        load_dotenv(dotenv_path=default_env, override=False)
+        return
+    if getattr(sys, "frozen", False):
+        exe_env = Path(sys.executable).resolve().parent / ".env"
+        if exe_env.exists():
+            load_dotenv(dotenv_path=exe_env, override=False)
 
 
 class ConfigManager:

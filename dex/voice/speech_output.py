@@ -29,8 +29,8 @@ SoundCue = Literal["wake", "listening", "completed", "error", "confirmation"]
 
 DEFAULT_LANGUAGE_VOICES: dict[str, str] = {
     "en": "en-IN-NeerjaNeural",
-    "hi": "hi-IN-SwaraNeural",
-    "kn": "kn-IN-SapnaNeural",
+    "hi": "hi-IN-MadhurNeural",
+    "kn": "kn-IN-GaganNeural",
 }
 
 
@@ -166,8 +166,17 @@ class SpeechOutputManager:
         self.last_provider_used: str = ""
         self.last_error: str = ""
 
+    def _resolve_tts_language(self, text: str, language: str | None = None) -> str:
+        """Resolve effective TTS language from script content, explicit argument, and config."""
+        if any("\u0c80" <= ch <= "\u0cff" for ch in text):
+            return "kn"
+        if any("\u0900" <= ch <= "\u097f" for ch in text):
+            return "hi"
+        lang = (language or self._config.general.language or "en").strip().lower()
+        return lang or "en"
+
     def select_voice(self, language: str | None = None) -> str:
-        lang = (language or self._config.general.language or "en").lower()
+        lang = (language or self._config.general.language or "en").strip().lower()
         if lang == "en" and self._config.voice.tts_voice:
             return self._config.voice.tts_voice
         return DEFAULT_LANGUAGE_VOICES.get(lang, self._config.voice.tts_voice or "en-IN-NeerjaNeural")
@@ -193,18 +202,32 @@ class SpeechOutputManager:
             if self._echo is not None:
                 self._echo.notify_playback_started()
             try:
+                active_lang = self._resolve_tts_language(text, language)
                 provider = self._config.voice.tts_provider
-                if provider == "fish_audio":
+                # Use Fish Audio for English only; non-English languages (e.g. Hindi/Kannada) use default Edge TTS voice.
+                if provider == "fish_audio" and active_lang == "en":
                     if self._speak_fish_audio(text):
                         self.last_provider_used = "fish_audio"
+                        logger.info("TTS spoke via fish_audio (lang=%s)", active_lang)
                         return True
                 if provider in ("fish_audio", "edge_tts"):
-                    if self._speak_edge_tts(text, self.select_voice(language)):
+                    voice_id = self.select_voice(active_lang)
+                    if self._speak_edge_tts(text, voice_id):
                         self.last_provider_used = "edge_tts"
+                        logger.info("TTS spoke via edge_tts (%s, lang=%s)", voice_id, active_lang)
                         return True
                 ok = self._speak_os_native(text)
                 self.last_provider_used = "os_native" if ok else "none"
+                if ok:
+                    logger.info("TTS spoke via os_native (lang=%s)", active_lang)
+                else:
+                    logger.warning("All TTS providers failed (lang=%s): %s", active_lang, self.last_error)
                 return ok
+            except Exception as exc:
+                self.last_provider_used = "none"
+                self.last_error = f"TTS playback error: {exc}"
+                logger.exception("Unhandled TTS error (lang=%s): %s", language or "auto", exc)
+                return False
             finally:
                 if self._echo is not None:
                     self._echo.notify_playback_stopped()
@@ -301,7 +324,8 @@ class SpeechOutputManager:
             self._play_audio_file_path(tmp_path, volume=self._config.voice.tts_volume)
             return True
         except Exception as exc:
-            logger.debug("Edge TTS failed, falling back to OS TTS: %s", exc)
+            self.last_error = f"Edge TTS failed ({voice}): {exc}"
+            logger.warning("Edge TTS failed (%s), falling back to OS TTS: %s", voice, exc)
             return False
         finally:
             if tmp_path and tmp_path.exists():
@@ -361,23 +385,50 @@ class SpeechOutputManager:
 
             MacOSAudioBackend.play_wav(str(path))
         elif sys.platform == "win32":
+            if path.exists():
+                try:
+                    import ctypes
+
+                    winmm = ctypes.windll.winmm
+                    buf = ctypes.create_unicode_buffer(256)
+                    err_buf = ctypes.create_unicode_buffer(256)
+                    alias = f"dextts_{threading.get_ident()}"
+                    rc_open = winmm.mciSendStringW(f'open "{path}" type mpegvideo alias {alias}', buf, 256, 0)
+                    if rc_open == 0:
+                        try:
+                            winmm.mciSendStringW(f"setaudio {alias} volume to {int(round(vol * 1000))}", buf, 256, 0)
+                            rc_play = winmm.mciSendStringW(f"play {alias} wait", buf, 256, 0)
+                            if rc_play == 0:
+                                return
+                            winmm.mciGetErrorStringW(rc_play, err_buf, 256)
+                            logger.warning("winmm play failed (rc=%s: %s), falling back to MediaPlayer", rc_play, err_buf.value)
+                        finally:
+                            winmm.mciSendStringW(f"close {alias}", buf, 256, 0)
+                    else:
+                        winmm.mciGetErrorStringW(rc_open, err_buf, 256)
+                        logger.warning("winmm open failed (rc=%s: %s), falling back to MediaPlayer", rc_open, err_buf.value)
+                except Exception as exc:
+                    logger.warning("Windows winmm playback error, falling back to MediaPlayer: %s", exc)
+
+            safe_path = str(path).replace("'", "''")
             ps_script = (
                 "Add-Type -AssemblyName presentationCore; "
                 "$p = New-Object System.Windows.Media.MediaPlayer; "
                 f"$p.Volume = {vol:.2f}; "
-                f"$p.Open([uri]'{path}'); "
-                "$ended = $false; "
-                "Register-ObjectEvent -InputObject $p -EventName MediaEnded -Action { $script:ended = $true } | Out-Null; "
+                f"$p.Open([uri]'{safe_path}'); "
                 "$p.Play(); "
-                "$deadline = (Get-Date).AddSeconds(45); "
-                "while (-not $ended -and (Get-Date) -lt $deadline) { "
+                "$started = Get-Date; "
+                "$deadline = $started.AddSeconds(45); "
+                "while ((Get-Date) -lt $deadline) { "
                 "  Start-Sleep -Milliseconds 100; "
-                "  if ($p.NaturalDuration.HasTimeSpan -and $p.Position -ge $p.NaturalDuration.TimeSpan) { break } "
+                "  if ($p.NaturalDuration.HasTimeSpan) { "
+                "    if ($p.Position -ge $p.NaturalDuration.TimeSpan) { break } "
+                "  } elseif (((Get-Date) - $started).TotalSeconds -ge 5) { break } "
                 "}; "
                 "$p.Close()"
             )
             subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                ["powershell", "-Sta", "-NoProfile", "-NonInteractive", "-Command", ps_script],
                 capture_output=True,
                 timeout=50,
                 check=False,

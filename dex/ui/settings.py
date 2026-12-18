@@ -267,6 +267,11 @@ class SettingsView(QWidget):
         self._comp_files = QCheckBox("Always confirm before overwriting, moving, or deleting files")
         self._comp_focus_timeout = QDoubleSpinBox()
         self._comp_focus_timeout.setRange(10.0, 600.0)
+        self._comp_gesture_port = QLineEdit()
+        self._comp_gesture_port.setPlaceholderText("auto (or e.g. COM11)")
+        self._comp_gesture_baud = QSpinBox()
+        self._comp_gesture_baud.setRange(1200, 115200)
+        self._comp_gesture_baud.setSingleStep(1200)
 
         form.addRow("", self._comp_uia)
         form.addRow("", self._comp_clicks)
@@ -274,6 +279,8 @@ class SettingsView(QWidget):
         form.addRow("", self._comp_messaging)
         form.addRow("", self._comp_files)
         form.addRow("Active App Focus Timeout (sec):", self._comp_focus_timeout)
+        form.addRow("Gesture Sensor Port:", self._comp_gesture_port)
+        form.addRow("Gesture Baud Rate:", self._comp_gesture_baud)
         return card
 
     # 5. Applications
@@ -481,6 +488,8 @@ class SettingsView(QWidget):
         self._comp_messaging.setChecked(cfg.computer.confirm_messaging_apps)
         self._comp_files.setChecked(cfg.computer.confirm_file_destructive)
         self._comp_focus_timeout.setValue(cfg.computer.app_focus_timeout_sec)
+        self._comp_gesture_port.setText(cfg.computer.gesture_port)
+        self._comp_gesture_baud.setValue(cfg.computer.gesture_baud)
 
         self._apps_autodiscover.setChecked(cfg.applications.auto_discover_apps)
 
@@ -545,6 +554,8 @@ class SettingsView(QWidget):
         cfg.computer.confirm_messaging_apps = self._comp_messaging.isChecked()
         cfg.computer.confirm_file_destructive = self._comp_files.isChecked()
         cfg.computer.app_focus_timeout_sec = self._comp_focus_timeout.value()
+        cfg.computer.gesture_port = self._comp_gesture_port.text().strip() or "auto"
+        cfg.computer.gesture_baud = self._comp_gesture_baud.value()
 
         cfg.applications.auto_discover_apps = self._apps_autodiscover.isChecked()
 

@@ -167,6 +167,8 @@ class MicrophoneManager:
                     break
             if sampled:
                 self.noise_floor_rms = max(0.003, min(0.25, (sum(sampled) / len(sampled)) * 1.35))
+                self._calibrated = True
+            return self.noise_floor_rms
         self._calibrated = True
         return self.noise_floor_rms
 
@@ -192,12 +194,27 @@ class MicrophoneManager:
         except queue.Empty:
             return None
 
+    def drain_frames(self) -> list[list[float]]:
+        """Pop and return all currently buffered frames without blocking."""
+        drained: list[list[float]] = []
+        while True:
+            try:
+                drained.append(self._frame_queue.get_nowait())
+            except queue.Empty:
+                break
+        return drained
+
+    def clear_frames(self) -> None:
+        """Discard any stale buffered audio frames from previous capture."""
+        self.drain_frames()
+
     def start_capture(self, level_callback: Callable[[float], None] | None = None) -> tuple[bool, str]:
         """Start capturing microphone audio without re-calibrating if already calibrated."""
         with self._lock:
             self._level_callback = level_callback
             if self._running:
                 return True, "Microphone already capturing."
+            self.clear_frames()
 
             devices = self.list_devices()
             if not devices:
@@ -317,6 +334,7 @@ class MicrophoneManager:
     def stop_capture(self) -> None:
         with self._lock:
             self._running = False
+            self.clear_frames()
             if self._stream is not None:
                 try:
                     self._stream.stop()  # type: ignore[attr-defined]

@@ -66,8 +66,6 @@ class AlarmsService:
             if not needle or needle in alarm.label.lower() or needle in alarm.trigger_time.lower():
                 if alarm.id is not None:
                     return self._db.delete_alarm(alarm.id)
-        if alarms[0].id is not None:
-            return self._db.delete_alarm(alarms[0].id)
         return False
 
     def due_alarms(self, now: datetime | None = None) -> list[Alarm]:

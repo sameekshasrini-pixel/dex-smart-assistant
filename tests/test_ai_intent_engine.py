@@ -136,3 +136,56 @@ def test_ai_provider_fallback_to_gemini_mock(tmp_path: Path) -> None:
                 _sys.modules.pop("google", None)
     finally:
         lc.shutdown()
+
+
+def test_gemini_429_uses_cooldown_instead_of_permanent_blacklist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json as _json
+    import sys as _sys
+    import time as _time
+    import urllib.error
+    import urllib.request
+
+    from dex.ai.gemini_client import GeminiClient
+
+    lc = DexLifecycle(data_dir=tmp_path, platform_override="win32", use_keyring=False, simulate_os_actions=True)
+    lc.startup()
+    try:
+        assert lc.config.ai.gemini_model == "gemini-2.5-flash"
+        lc.secrets.set_secret("GEMINI_API_KEY", "AIza_test_mock")
+        client = GeminiClient(lc.config, lc.secrets)
+
+        calls: list[str] = []
+        fail_429 = {"active": True}
+
+        class _MockOk:
+            def __enter__(self) -> _MockOk:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return _json.dumps({"candidates": [{"content": {"parts": [{"text": "OK"}]}}]}).encode("utf-8")
+
+        def _mock_urlopen(req: urllib.request.Request, timeout: float = 10) -> object:
+            calls.append(req.full_url)
+            if "gemini-2.5-flash:" in req.full_url and fail_429["active"]:
+                raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)  # type: ignore[arg-type]
+            return _MockOk()
+
+        monkeypatch.setitem(_sys.modules, "google", None)  # type: ignore[arg-type]
+        monkeypatch.setattr(urllib.request, "urlopen", _mock_urlopen)
+
+        assert client.generate_text("hello") == "OK"
+        assert "gemini-2.5-flash" not in client._dead_models
+        assert "gemini-2.5-flash" in client._rate_limited_until
+
+        # After cooldown expires, gemini-2.5-flash is eligible again
+        fail_429["active"] = False
+        client._discovered_model = None
+        client._rate_limited_until["gemini-2.5-flash"] = _time.monotonic() - 1.0
+        calls.clear()
+        assert client.generate_text("hello again") == "OK"
+        assert any("gemini-2.5-flash:" in u for u in calls)
+    finally:
+        lc.shutdown()

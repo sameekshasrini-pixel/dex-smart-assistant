@@ -25,7 +25,7 @@ from typing import Callable
 from dex.app.configuration import DexConfig
 from dex.security.permissions import PermissionManager
 from dex.security.secrets import SecretManager
-from dex.voice.microphone import floats_to_pcm16_bytes
+from dex.voice.microphone import compute_rms, floats_to_pcm16_bytes
 
 logger = logging.getLogger("dex.voice.transcription")
 
@@ -175,6 +175,8 @@ class HybridTranscriber:
 
         if not frames:
             return TranscriptionResult(text="", language="en", confidence=0.0, backend="none", error="Empty audio.")
+        if max((compute_rms(f) for f in frames if f), default=0.0) < 0.002:
+            return TranscriptionResult(text="", language="en", confidence=0.0, backend="none", error="Silent audio.")
 
         wav_bytes = frames_to_wav_bytes(frames, sample_rate=sample_rate)
         mode = self._config.voice.recognition_mode
@@ -301,7 +303,7 @@ class HybridTranscriber:
                 self._loaded_model_name = model_size
 
             lang_arg = None if language == "auto" else language
-            init_prompt = "Hey DEX, Chrome, Notepad, Calculator, YouTube, Chikni Chameli, Swiggy, Instamart, Amazon."
+            init_prompt = "DEX, Chrome, Notepad, Calculator, YouTube, Swiggy, Instamart, Amazon."
             segments, info = self._faster_whisper_model.transcribe(  # type: ignore[attr-defined]
                 str(wav_path),
                 language=lang_arg,
@@ -328,6 +330,8 @@ class HybridTranscriber:
             parts: list[str] = []
             logprobs: list[float] = []
             for seg in seg_list:
+                if float(getattr(seg, "no_speech_prob", 0.0) or 0.0) > 0.75:
+                    continue
                 txt = seg.text.strip()
                 if txt:
                     parts.append(txt)
@@ -431,10 +435,7 @@ class HybridTranscriber:
         fields = {
             "model": "whisper-large-v3-turbo",
             "response_format": "json",
-            "prompt": (
-                "Hey DEX. Play Chikni Chameli on YouTube. Order 100g paneer from Swiggy Instamart or Amazon. "
-                "Open Calculator. Take a screenshot. Switch to Hindi or Kannada."
-            ),
+            "temperature": "0",
         }
         if language in ("en", "hi", "kn"):
             fields["language"] = language
@@ -468,6 +469,8 @@ class HybridTranscriber:
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
                 self._groq_blocked_until = time.monotonic() + 300.0
+            elif exc.code == 429:
+                self._groq_blocked_until = time.monotonic() + 60.0
             logger.warning("Groq cloud STT error: %s", exc)
             return TranscriptionResult(text="", language="en", confidence=0.0, backend="groq_whisper", error=str(exc))
         except Exception as exc:
@@ -481,9 +484,8 @@ class HybridTranscriber:
         for m in (
             self._discovered_gemini_model,
             self._config.ai.gemini_model,
-            "gemini-3.5-flash-lite",
-            "gemini-3.8-flash",
             "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
             "gemini-2.0-flash",
         ):
             if m and m not in candidates_to_try:
@@ -496,10 +498,11 @@ class HybridTranscriber:
             lang_directive = " The active language is Hindi: write Hindi speech cleanly in Devanagari script (हिंदी), preserving any English app/product names."
 
         lang_hint = (
-            "Transcribe faithfully in the spoken language (English, Hindi in Devanagari, Kannada in Kannada script, "
-            "or Indian-English code-switched speech). Recognize 'Hey DEX', Hindi/Bollywood song titles (e.g. 'Chikni Chameli'), "
-            "Indian brands ('Swiggy Instamart', 'Amazon', 'Milky Mist'), app names, numbers, and product names accurately."
-            f"{lang_directive} Return only the exact transcription without commentary."
+            "Transcribe ONLY the exact human speech actually spoken in this audio clip "
+            "(English, Hindi in Devanagari script, Kannada in Kannada script, or Indian-English code-switched speech). "
+            "Do NOT invent, guess, or complete unspoken commands. "
+            "If the audio contains only silence, breathing, background noise, or unintelligible sound, return an empty string."
+            f"{lang_directive} Return only the exact spoken words without commentary or quotes."
         )
         payload = {
             "contents": [
@@ -509,7 +512,8 @@ class HybridTranscriber:
                         {"inline_data": {"mime_type": "audio/wav", "data": base64.b64encode(wav_bytes).decode("ascii")}},
                     ]
                 }
-            ]
+            ],
+            "generationConfig": {"temperature": 0.0},
         }
         stt_timeout = max(10.0, min(12.0, float(self._config.ai.request_timeout_sec)))
         last_exc: Exception | None = None
@@ -552,9 +556,10 @@ class HybridTranscriber:
                     break
                 if exc.code == 404 and not discovered:
                     discovered = True
-                    for dm in GeminiClient._discover_generate_models(api_key, timeout=4.0):
-                        if dm not in tried:
-                            queue.append(dm)
+                    discovered_models = [
+                        dm for dm in GeminiClient._discover_generate_models(api_key, timeout=4.0) if dm not in tried
+                    ]
+                    queue = discovered_models + [m for m in queue if m not in discovered_models]
                 elif exc.code != 404:
                     break
             except Exception as exc:

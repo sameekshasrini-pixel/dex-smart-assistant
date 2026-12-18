@@ -77,3 +77,104 @@ def test_cross_platform_shortcuts_and_browser_controls(tmp_path: Path) -> None:
     finally:
         win_lc.shutdown()
         mac_lc.shutdown()
+
+
+def test_layout_signature_matches_under_dpi_scaling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    from PIL import Image, ImageGrab
+
+    lc = DexLifecycle(data_dir=tmp_path, platform_override="win32", use_keyring=False, simulate_os_actions=True)
+    lc.startup()
+    try:
+        lc.permissions.set_state("screen_capture", "granted")
+        lc.permissions.set_state("keyboard_mouse", "granted")
+
+        # Simulate 150% DPI scaling: physical 1920x1080 vs Qt logical 1280x720 * 1.5
+        monkeypatch.setattr(ImageGrab, "grab", lambda all_screens=False: Image.new("RGB", (1920, 1080)))
+
+        class _FakeGeo:
+            def width(self) -> int:
+                return 1280
+
+            def height(self) -> int:
+                return 720
+
+        class _FakeScreen:
+            def geometry(self) -> _FakeGeo:
+                return _FakeGeo()
+
+            def devicePixelRatio(self) -> float:
+                return 1.5
+
+        class _FakeQGuiApplication:
+            @staticmethod
+            def platformName() -> str:
+                return "windows"
+
+            @staticmethod
+            def primaryScreen() -> _FakeScreen:
+                return _FakeScreen()
+
+        fake_pyside = types.ModuleType("PySide6")
+        fake_qtgui = types.ModuleType("PySide6.QtGui")
+        fake_qtgui.QGuiApplication = _FakeQGuiApplication  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "PySide6", fake_pyside)
+        monkeypatch.setitem(sys.modules, "PySide6.QtGui", fake_qtgui)
+
+        snap = lc.capture.capture()
+        assert snap.layout_signature == lc.capture.current_layout_signature()
+        lc.mouse.click(100, 100, expected_layout_signature=snap.layout_signature)
+    finally:
+        lc.shutdown()
+
+
+def test_gesture_controller_actions_cooldown_and_permissions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import dex.computer.gestures as gestures_mod
+
+    lc = DexLifecycle(data_dir=tmp_path, platform_override="win32", use_keyring=False, simulate_os_actions=True)
+    lc.startup()
+    try:
+        lc.permissions.set_state("keyboard_mouse", "granted")
+        vol_calls: list[str] = []
+        monkeypatch.setattr(
+            gestures_mod,
+            "adjust_system_volume",
+            lambda _os, action, **_kw: (vol_calls.append(action), f"vol:{action}")[1],
+        )
+
+        # Start / Stop lifecycle
+        ok_start, _ = lc.set_gestures_enabled(True)
+        assert ok_start is True
+        assert lc.gestures_enabled is True
+        assert lc.get_status().gestures_enabled is True
+
+        # UP -> scroll up, cooldown blocks immediate repeat, DOWN -> scroll down, RIGHT/LEFT -> volume
+        lc.gestures.cooldown_sec = 0.0
+        assert lc.gestures.handle_gesture("UP") is True
+        assert lc.gestures.handle_gesture("DOWN") is True
+        assert lc.gestures.handle_gesture("RIGHT") is True
+        assert lc.gestures.handle_gesture("LEFT") is True
+        assert lc.gestures.handle_gesture("UNKNOWN") is False
+
+        scrolls = [a["clicks"] for a in lc.mouse.action_log if a.get("action") == "scroll"]
+        assert scrolls == [5, -5]
+        assert vol_calls == ["up", "down"]
+
+        # Cooldown blocks rapid double triggers
+        lc.gestures.cooldown_sec = 10.0
+        assert lc.gestures.handle_gesture("UP") is False
+
+        # Emergency stop halts gestures
+        lc.trigger_emergency_stop()
+        assert lc.gestures_enabled is False
+        assert lc.gestures.status == "Off"
+
+        # Permission denial blocks start & handling
+        lc.permissions.set_state("keyboard_mouse", "denied")
+        ok_denied, _ = lc.set_gestures_enabled(True)
+        assert ok_denied is False
+        assert lc.gestures.handle_gesture("UP") is False
+    finally:
+        lc.shutdown()

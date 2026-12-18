@@ -48,12 +48,14 @@ class WindowsAudioBackend:
         """Attempt offline Windows System.Speech WAV recognition."""
         if sys.platform != "win32":
             return "", 0.0
+        safe_lang = language.replace("'", "''")
+        safe_path = str(wav_path).replace("'", "''")
         ps_script = (
             "Add-Type -AssemblyName System.Speech; "
-            f"$culture = New-Object System.Globalization.CultureInfo('{language}'); "
+            f"$culture = New-Object System.Globalization.CultureInfo('{safe_lang}'); "
             "$rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine($culture); "
             "$rec.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); "
-            f"$rec.SetInputToWaveFile('{wav_path}'); "
+            f"$rec.SetInputToWaveFile('{safe_path}'); "
             "$res = $rec.Recognize(); "
             "if ($res -ne $null) { Write-Output ($res.Confidence.ToString() + '|' + $res.Text) }"
         )

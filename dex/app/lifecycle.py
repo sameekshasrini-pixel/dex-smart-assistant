@@ -21,6 +21,7 @@ from dex.automation.task_planner import TaskPlanner
 from dex.browser.browser_controller import BrowserController
 from dex.computer.accessibility import AccessibilityInspector
 from dex.computer.apps import AppManager
+from dex.computer.gestures import GestureController
 from dex.computer.keyboard import KeyboardController
 from dex.computer.mouse import MouseController
 from dex.computer.screen_capture import ScreenCaptureService
@@ -57,6 +58,8 @@ class RuntimeStatus:
     emergency_stopped: bool
     os_name: str
     primary_modifier: str
+    gestures_enabled: bool = False
+    gesture_status: str = "Off"
 
 
 class DexLifecycle:
@@ -105,6 +108,13 @@ class DexLifecycle:
         )
         self.mouse = MouseController(self.platform, self.permissions, self.capture, simulate=simulate_os_actions)
         self.keyboard = KeyboardController(self.platform, self.permissions, simulate=simulate_os_actions)
+        self.gestures = GestureController(
+            self.config,
+            self.permissions,
+            self.mouse,
+            self.platform,
+            simulate=simulate_os_actions,
+        )
         self.apps = AppManager(self.config, self.platform, simulate=simulate_os_actions)
         self.browser = BrowserController(
             self.config, self.permissions, self.apps, self.keyboard, self.mouse, simulate=simulate_os_actions
@@ -166,6 +176,7 @@ class DexLifecycle:
         )
 
         self.microphone_enabled: bool = False
+        self.gestures_enabled: bool = False
         self.emergency_stopped: bool = False
         self._started: bool = False
         self.last_plan: TaskPlan | None = None
@@ -196,8 +207,13 @@ class DexLifecycle:
         )
 
     def shutdown(self) -> None:
-        """Stop voice pipeline, flush state, and close database cleanly."""
+        """Stop voice pipeline, gesture listener, flush state, and close database cleanly."""
         self.voice.stop()
+        try:
+            self.gestures.stop()
+        except Exception:
+            pass
+        self.gestures_enabled = False
         try:
             self.shopping.close()
         except Exception:
@@ -238,7 +254,31 @@ class DexLifecycle:
             emergency_stopped=self.emergency_stopped,
             os_name=self.platform.os_name,
             primary_modifier=self.platform.primary_modifier,
+            gestures_enabled=self.gestures_enabled,
+            gesture_status=self.gestures.status,
         )
+
+    def set_gestures_enabled(self, enabled: bool) -> tuple[bool, str]:
+        """Toggle APDS-9960 hardware gesture control respecting permissions."""
+        if enabled:
+            ok, msg = self.gestures.start()
+            if not ok:
+                return False, msg
+            self.gestures_enabled = True
+            self.emergency_stopped = False
+        else:
+            self.gestures.stop()
+            self.gestures_enabled = False
+            msg = "Gesture control stopped."
+
+        self.audit.record(
+            event_type="gestures_toggle",
+            actor="user",
+            target="apds9960_gestures",
+            decision="allowed",
+            details={"enabled": enabled, "port": self.gestures.connected_port},
+        )
+        return True, msg
 
     def set_microphone_enabled(self, enabled: bool) -> tuple[bool, str]:
         """Toggle microphone capture respecting the permission gate."""
@@ -272,10 +312,12 @@ class DexLifecycle:
         return True, mode_note
 
     def trigger_emergency_stop(self) -> None:
-        """Immediately halt active tasks and disable microphone listening."""
+        """Immediately halt active tasks, gestures, and disable microphone listening."""
         self.emergency_stopped = True
         self.microphone_enabled = False
+        self.gestures_enabled = False
         self.voice.stop()
+        self.gestures.stop()
         self.executor.request_stop()
         self.audit.record(
             event_type="emergency_stop",
@@ -314,8 +356,9 @@ class DexLifecycle:
                     self.on_voice_result(result.text, reply, record.status)
                 except Exception:
                     pass
-            if record.status != TaskStatus.WAITING_FOR_CONFIRMATION.value and self.config.voice.spoken_responses:
-                self.voice.tts.speak(reply, language=result.language)
+            if self.config.voice.spoken_responses and reply.strip():
+                tts_lang = self.config.general.language if self.config.general.language in ("hi", "kn") else result.language
+                self.voice.tts.speak(reply, language=tts_lang)
 
         if self.apps.simulate:
             _exec_and_notify()
